@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chrome Mirror</title>
+    <style>
+      <!-- CRITICAL_CSS -->
+    </style>
+    <link rel="stylesheet" href="styles.css" />
+    <!-- Task 2: WS preconnect — fires before module scripts load -->
+    <script>
+      window.__earlyWs = (function () {
+        try {
+          var ws = new WebSocket(
+            (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host,
+          );
+          ws.binaryType = 'arraybuffer';
+          var q = [];
+          ws.onmessage = function (e) {
+            q.push(e);
+          };
+          window.__earlyWsQueue = q;
+          return ws;
+        } catch (e) {
+          return null;
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <!-- Browser Chrome -->
+    <div id="browser-chrome" class="browser-chrome">
+      <!-- Tab strip -->
+      <div class="tab-strip" id="tab-strip"></div>
+      <!-- Navigation bar -->
+      <div class="nav-bar">
+        <div class="nav-buttons">
+          <button id="btn-back" class="nav-btn" title="Go back">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M10 3L5 8l5 5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button id="btn-forward" class="nav-btn" title="Go forward">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M6 3l5 5-5 5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button id="btn-refresh" class="nav-btn" title="Refresh page">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M13 8A5 5 0 113 6"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              />
+              <path
+                d="M3 2v4h4"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+        <div class="address-bar">
+          <svg class="address-bar-icon" width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" />
+            <path
+              d="M8 2a9 9 0 014 6 9 9 0 01-4 6 9 9 0 01-4-6 9 9 0 014-6z"
+              stroke="currentColor"
+              stroke-width="1.2"
+            />
+            <path d="M2 8h12" stroke="currentColor" stroke-width="1.2" />
+          </svg>
+          <input
+            id="address-input"
+            class="address-input"
+            type="text"
+            placeholder="Enter URL..."
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </div>
+        <div class="nav-actions">
+          <div class="zoom-controls">
+            <button id="btn-zoom-out" class="nav-btn" title="Zoom out">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <circle cx="7" cy="7" r="5" stroke="currentColor" stroke-width="1.5" />
+                <path
+                  d="M11 11l3 3"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+                <path d="M5 7h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+            <span id="zoom-level" class="zoom-label" title="Click to reset zoom">100%</span>
+            <button id="btn-zoom-in" class="nav-btn" title="Zoom in">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <circle cx="7" cy="7" r="5" stroke="currentColor" stroke-width="1.5" />
+                <path
+                  d="M11 11l3 3"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M5 7h4M7 5v4"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+          <div class="nav-separator"></div>
+          <button id="btn-view-only" class="nav-btn toolbar-toggle" title="View-only mode">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+              <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.5" />
+            </svg>
+          </button>
+          <button id="btn-copy-page" class="nav-btn" title="Copy page text">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <rect
+                x="5"
+                y="1"
+                width="9"
+                height="11"
+                rx="1"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+              <path
+                d="M3 5v8a1 1 0 001 1h7"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+          <button id="btn-copy-selection" class="nav-btn" title="Copy selection">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M4 2h8M4 6h8M4 10h5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              />
+              <path
+                d="M11 9l2 2-2 2"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button id="btn-sidebar" class="nav-btn" title="Text panel">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <rect
+                x="1"
+                y="2"
+                width="14"
+                height="12"
+                rx="1"
+                stroke="currentColor"
+                stroke-width="1.5"
+              />
+              <line x1="10" y1="2" x2="10" y2="14" stroke="currentColor" stroke-width="1.5" />
+            </svg>
+          </button>
+          <button id="btn-fullscreen" class="nav-btn" title="Fullscreen">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M2 6V3a1 1 0 011-1h3M10 2h3a1 1 0 011 1v3M14 10v3a1 1 0 01-1 1h-3M6 14H3a1 1 0 01-1-1v-3"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button id="btn-settings" class="nav-btn" title="CDP Settings">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+              <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <!-- Page title bar -->
+      <div class="title-bar">
+        <span id="page-title" class="page-title">Chrome Mirror</span>
+        <div class="title-bar-indicators">
+          <div id="cdp-status" class="cdp-status" title="CDP connection">
+            <span class="cdp-status-dot"></span>
+            <span class="cdp-status-text">CDP</span>
+          </div>
+          <div id="status" class="status disconnected">
+            <span class="status-dot"></span>
+            <span class="status-text">Disconnected</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main content area -->
+    <div id="app-layout" class="app-layout">
+      <div id="canvas-area" class="canvas-area">
+        <canvas id="mirror-canvas"></canvas>
+      </div>
+      <div id="sidebar" class="sidebar hidden">
+        <div class="sidebar-header">
+          <span class="sidebar-title">Page Text</span>
+          <div class="sidebar-actions">
+            <button id="btn-sidebar-refresh" class="sidebar-btn" title="Refresh text">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M13 8A5 5 0 113 6"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M3 2v4h4"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button id="btn-sidebar-copy" class="sidebar-btn" title="Copy all text">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <rect
+                  x="5"
+                  y="1"
+                  width="9"
+                  height="11"
+                  rx="1"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                />
+                <path
+                  d="M3 5v8a1 1 0 001 1h7"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+            <button id="btn-sidebar-clear" class="sidebar-btn" title="Clear text">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M2 4h12M5 4V3a1 1 0 011-1h4a1 1 0 011 1v1M6 7v5M10 7v5"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+            <button id="btn-sidebar-close" class="sidebar-btn" title="Close panel">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M4 4l8 8M12 4l-8 8"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="sidebar-content" class="sidebar-content">
+          <p class="sidebar-placeholder">Click refresh to load page text</p>
+        </div>
+      </div>
+    </div>
+
+    <div id="stats" class="stats hidden">
+      <div id="stats-content"></div>
+    </div>
+
+    <script type="module" src="main.js"></script>
+  </body>
+</html>
