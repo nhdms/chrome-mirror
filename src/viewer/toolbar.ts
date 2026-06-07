@@ -43,57 +43,125 @@ class TabStrip {
         this.render(msg.tabs as TabInfo[]);
       }
     });
+
+    // TabStrip loads lazily, so the initial tabsChanged from viewer:connected
+    // has already been replayed before this subscriber existed. Pull current
+    // tabs explicitly to populate on mount.
+    this.sendControl('getTabs')
+      .then((data) => {
+        try {
+          const tabs = JSON.parse(data) as TabInfo[];
+          if (Array.isArray(tabs) && tabs.length > 0) this.render(tabs);
+        } catch {
+          /* ignore */
+        }
+      })
+      .catch(() => {});
   }
+
+  /** Cache of rendered tab elements, keyed by target id. */
+  private items = new Map<string, HTMLElement>();
+  private newBtn: HTMLElement | null = null;
 
   private render(tabs: TabInfo[]): void {
     if (!this.container) return;
-    this.container.innerHTML = '';
 
-    for (const tab of tabs) {
-      const item = document.createElement('div');
-      item.className = 'tab-item' + (tab.active ? ' active' : '');
-      item.title = tab.title || tab.url;
-
-      const favicon = document.createElement('img');
-      favicon.className = 'tab-favicon';
-      favicon.src = getFaviconUrl(tab.url);
-      favicon.onerror = () => {
-        favicon.src = GENERIC_FAVICON_SVG;
-      };
-      item.appendChild(favicon);
-
-      const title = document.createElement('span');
-      title.className = 'tab-title';
-      title.textContent = tab.title || tab.url || 'New Tab';
-      item.appendChild(title);
-
-      const closeBtn = document.createElement('button');
-      closeBtn.className = 'tab-close';
-      closeBtn.title = 'Close tab';
-      closeBtn.innerHTML =
-        '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
-      closeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.sendControl('closeTab', { targetId: tab.id }).catch(() => {});
+    // Ensure the "+" button exists once, at the end of the strip.
+    if (!this.newBtn) {
+      const btn = document.createElement('button');
+      btn.className = 'tab-new-btn';
+      btn.title = 'New tab';
+      btn.textContent = '+';
+      btn.addEventListener('click', () => {
+        this.sendControl('newTab', {}).catch(() => {});
       });
-      item.appendChild(closeBtn);
-
-      item.addEventListener('click', () => {
-        this.sendControl('selectTab', { targetId: tab.id }).catch(() => {});
-      });
-
-      this.container.appendChild(item);
+      this.container.appendChild(btn);
+      this.newBtn = btn;
     }
 
-    // New tab button
-    const newBtn = document.createElement('button');
-    newBtn.className = 'tab-new-btn';
-    newBtn.title = 'New tab';
-    newBtn.textContent = '+';
-    newBtn.addEventListener('click', () => {
-      this.sendControl('newTab', {}).catch(() => {});
+    const incoming = new Set(tabs.map((t) => t.id));
+
+    // Remove tabs no longer present
+    for (const [id, el] of this.items) {
+      if (!incoming.has(id)) {
+        el.remove();
+        this.items.delete(id);
+      }
+    }
+
+    // Upsert + ensure correct order
+    let prev: HTMLElement | null = null;
+    for (const tab of tabs) {
+      let el = this.items.get(tab.id);
+      if (!el) {
+        el = this.createItem(tab);
+        this.items.set(tab.id, el);
+      }
+      this.updateItem(el, tab);
+
+      // Place el after `prev` (or as first child if prev is null)
+      const target = prev ? prev.nextSibling : this.container.firstChild;
+      if (el !== target) {
+        this.container.insertBefore(el, target);
+      }
+      prev = el;
+    }
+
+    // Keep "+" at the tail
+    if (this.newBtn && this.newBtn !== this.container.lastChild) {
+      this.container.appendChild(this.newBtn);
+    }
+  }
+
+  private createItem(tab: TabInfo): HTMLElement {
+    const item = document.createElement('div');
+    item.dataset.tabId = tab.id;
+
+    const favicon = document.createElement('img');
+    favicon.className = 'tab-favicon';
+    favicon.onerror = () => {
+      favicon.src = GENERIC_FAVICON_SVG;
+    };
+    item.appendChild(favicon);
+
+    const title = document.createElement('span');
+    title.className = 'tab-title';
+    item.appendChild(title);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'tab-close';
+    closeBtn.title = 'Close tab';
+    closeBtn.innerHTML =
+      '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.sendControl('closeTab', { targetId: tab.id }).catch(() => {});
     });
-    this.container.appendChild(newBtn);
+    item.appendChild(closeBtn);
+
+    item.addEventListener('click', () => {
+      this.sendControl('selectTab', { targetId: tab.id }).catch(() => {});
+    });
+
+    return item;
+  }
+
+  private updateItem(el: HTMLElement, tab: TabInfo): void {
+    el.className = 'tab-item' + (tab.active ? ' active' : '');
+    el.title = tab.title || tab.url;
+
+    const favicon = el.querySelector('.tab-favicon') as HTMLImageElement | null;
+    const newFavicon = getFaviconUrl(tab.url);
+    if (favicon && favicon.dataset.src !== newFavicon) {
+      favicon.src = newFavicon;
+      favicon.dataset.src = newFavicon;
+    }
+
+    const title = el.querySelector('.tab-title') as HTMLElement | null;
+    const newTitle = tab.title || tab.url || 'New Tab';
+    if (title && title.textContent !== newTitle) {
+      title.textContent = newTitle;
+    }
   }
 }
 
@@ -489,6 +557,20 @@ export class Toolbar {
         document.documentElement.requestFullscreen().catch(() => {});
       } else {
         document.exitFullscreen().catch(() => {});
+      }
+    });
+
+    // DevTools — request a frontend URL from the server and open it
+    document.getElementById('btn-devtools')?.addEventListener('click', async () => {
+      try {
+        const url = await this.sendControl('openDevtools');
+        if (url) {
+          window.open(url, '_blank', 'noopener');
+        } else {
+          alert('DevTools unavailable: the CDP host has no HTTP discovery endpoint reachable from this browser.');
+        }
+      } catch (err) {
+        alert(`Failed to open DevTools: ${(err as Error).message}`);
       }
     });
 

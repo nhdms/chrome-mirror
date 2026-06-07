@@ -1,6 +1,6 @@
 {
   "name": "chrome-mirror",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Mirror a Chrome browser to a web viewer via CDP — multi-tab, zoom, remote host, no detection",
   "keywords": [

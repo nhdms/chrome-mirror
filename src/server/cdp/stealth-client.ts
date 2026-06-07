@@ -1,19 +1,34 @@
-import CDP from 'chrome-remote-interface';
 import type { ConnectOptions } from '../../shared/types.js';
 import { DEFAULT_CDP_HOST, DEFAULT_CDP_PORT, SAFE_CDP_DOMAINS } from '../../shared/constants.js';
 import { getDomain, isDomainBlocked } from './domain-filter.js';
 import { appendTokenToWsUrl } from '../cli/parse-cdp-host.js';
-import { DirectWsCdp } from './direct-ws-cdp.js';
+import { DirectWsCdp, CdpSession } from './direct-ws-cdp.js';
 import { EventEmitter } from 'events';
 
-/** Minimal interface satisfied by both CDP.Client (CRI) and DirectWsCdp. */
+/** Minimal interface satisfied by CdpSession (and any CDP-like wrapper). */
 interface CdpLike {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
   close(): Promise<void> | void;
   on(event: string, handler: (...args: any[]) => void): unknown;
 }
 
+/**
+ * Stealth wrapper around a flatten-mode CDP **session**.
+ *
+ * Architecture: connects to the browser-level WS, attaches to a single page
+ * target via `Target.attachToTarget {flatten:true}`, and routes all subsequent
+ * page commands/events through `sessionId`. This keeps the per-page WS slot
+ * free so DevTools can attach to the same page concurrently with mirroring.
+ *
+ * The browser-level connection may be **owned** (built by this client) or
+ * **shared** (injected by the session orchestrator). When shared, reconnect
+ * is handled by the owner and this client just re-attaches its session.
+ */
 export class StealthClient extends EventEmitter {
+  private browserConn: DirectWsCdp | null = null;
+  private ownsBrowserConn = false;
+  private session: CdpSession | null = null;
+  private currentTargetId: string | null = null;
   private client: CdpLike | null = null;
   private options: ConnectOptions;
   private reconnectAttempts = 0;
@@ -42,118 +57,111 @@ export class StealthClient extends EventEmitter {
     return this.client;
   }
 
-  /** Build the effective WS URL, appending token when needed. */
-  private resolveWsUrl(): string | undefined {
-    const { wsUrl, token } = this.options;
-    if (!wsUrl) return undefined;
-    return token ? appendTokenToWsUrl(wsUrl, token) : wsUrl;
+  get activeTargetId(): string | null {
+    return this.currentTargetId;
+  }
+
+  get browserConnection(): DirectWsCdp | null {
+    return this.browserConn;
+  }
+
+  /**
+   * Inject a browser-level WS connection owned by someone else (typically
+   * the Session orchestrator, who shares it with TabWatcher). Must be called
+   * before `connect()`. When set, this client will NOT close the connection
+   * on `disconnect()` and will NOT run its own reconnect loop — the owner is
+   * responsible for both.
+   */
+  useSharedBrowserConnection(conn: DirectWsCdp): void {
+    this.browserConn = conn;
+    this.ownsBrowserConn = false;
+  }
+
+  /** Resolve the browser-level WS URL to dial when owning the connection. */
+  private async resolveBrowserWsUrl(): Promise<string> {
+    const { wsUrl, token, host, port } = this.options;
+    if (wsUrl) {
+      return token ? appendTokenToWsUrl(wsUrl, token) : wsUrl;
+    }
+    const res = await fetch(`http://${host}:${port}/json/version`);
+    if (!res.ok) throw new Error(`/json/version returned ${res.status}`);
+    const info = (await res.json()) as { webSocketDebuggerUrl?: string };
+    if (!info.webSocketDebuggerUrl) throw new Error('No webSocketDebuggerUrl in /json/version');
+    return info.webSocketDebuggerUrl;
+  }
+
+  /** Pick a page target to attach to (prefers an active page tab). */
+  private async pickPageTarget(): Promise<string> {
+    if (!this.browserConn) throw new Error('Browser connection not ready');
+    const res = (await this.browserConn.send('Target.getTargets')) as {
+      targetInfos: Array<{ targetId: string; type: string; url: string }>;
+    };
+    const page = res.targetInfos.find(
+      (t) =>
+        t.type === 'page' &&
+        !t.url.startsWith('chrome-extension://') &&
+        !t.url.startsWith('devtools://'),
+    );
+    if (!page) throw new Error('No inspectable page targets');
+    return page.targetId;
+  }
+
+  /** Open a flatten session against `targetId` and wire it as the active client. */
+  private async attachSession(targetId: string): Promise<void> {
+    if (!this.browserConn) throw new Error('Browser connection not ready');
+    const res = (await this.browserConn.send('Target.attachToTarget', {
+      targetId,
+      flatten: true,
+    })) as { sessionId: string };
+    this.currentTargetId = targetId;
+    this.session = new CdpSession(this.browserConn, res.sessionId);
+    this.client = this.session;
   }
 
   async connect(): Promise<void> {
-    const wsUrl = this.resolveWsUrl();
-
-    if (wsUrl) {
-      // Direct WebSocket connect (browserless / custom CDP endpoint).
-      // Uses our minimal DirectWsCdp client — CRI's handshake doesn't work
-      // against browserless for reasons unclear from the wire (same headers
-      // succeed via raw ws, fail via CRI). DirectWsCdp implements just the
-      // CDP send/event/close surface we need.
-      try {
-        this.client = await DirectWsCdp.connect(wsUrl);
-        this._connected = true;
-        this.reconnectAttempts = 0;
-
-        this.client.on('disconnect', () => {
+    try {
+      // 1. Establish browser-level WS if we don't have one
+      if (!this.browserConn) {
+        const wsUrl = await this.resolveBrowserWsUrl();
+        this.browserConn = await DirectWsCdp.connect(wsUrl);
+        this.ownsBrowserConn = true;
+        // Only own-connection paths handle reconnect at this layer
+        this.browserConn.on('disconnect', () => {
           this._connected = false;
           this.stopHeartbeat();
-          this.emit('disconnected', 'CDP connection closed');
+          this.emit('disconnected', 'Browser WS closed');
           this.attemptReconnect();
         });
-
-        this.emit('connected');
-      } catch (err) {
-        this._connected = false;
-        throw new Error(`Failed to connect to CDP at ${wsUrl}: ${(err as Error).message}`);
       }
-      return;
-    }
 
-    const { host, port } = this.options;
-    try {
-      try {
-        this.client = await CDP({ host, port });
-      } catch (err) {
-        // If no inspectable targets, create a new tab and retry
-        if ((err as Error).message?.includes('No inspectable targets')) {
-          const endpoint = `http://${host}:${port}/json/new`;
-          const res = await fetch(endpoint, { method: 'PUT' });
-          if (!res.ok) throw new Error(`Failed to create new tab: ${res.statusText}`);
-          const target = (await res.json()) as { id: string };
-          this.client = await CDP({ host, port, target: target.id });
-        } else {
-          throw err;
-        }
-      }
+      // 2. Attach to a page target
+      const targetId = await this.pickPageTarget();
+      await this.attachSession(targetId);
 
       this._connected = true;
       this.reconnectAttempts = 0;
-
-      this.client.on('disconnect', () => {
-        this._connected = false;
-        this.stopHeartbeat();
-        this.emit('disconnected', 'CDP connection closed');
-        this.attemptReconnect();
-      });
-
       this.emit('connected');
     } catch (err) {
       this._connected = false;
-      throw new Error(`Failed to connect to CDP at ${host}:${port}: ${(err as Error).message}`);
+      const where = this.options.wsUrl ?? `${this.options.host}:${this.options.port}`;
+      throw new Error(`Failed to connect to CDP at ${where}: ${(err as Error).message}`);
     }
   }
 
   async switchTarget(targetId: string): Promise<void> {
-    const { host, port } = this.options;
-    const wsUrl = this.resolveWsUrl();
-
-    // Close existing connection without triggering reconnect
-    const oldMaxRetries = this.maxReconnectAttempts;
-    this.maxReconnectAttempts = 0;
-
-    if (this.client) {
+    if (!this.browserConn) throw new Error('Not connected');
+    if (this.session) {
       try {
-        await this.client.close();
+        await this.session.close();
       } catch {
         /* ignore */
       }
+      this.session = null;
       this.client = null;
-      this._connected = false;
     }
-
-    // Restore reconnect capability
-    this.maxReconnectAttempts = oldMaxRetries;
-
-    // Connect to the new target
     try {
-      if (wsUrl) {
-        const u = new URL(wsUrl);
-        const query = u.search;
-        u.pathname = `/devtools/page/${targetId}`;
-        const targetUrl = u.toString().replace(/\?.*$/, '') + query;
-        this.client = await DirectWsCdp.connect(targetUrl);
-      } else {
-        this.client = await CDP({ host, port, target: targetId });
-      }
+      await this.attachSession(targetId);
       this._connected = true;
-
-      this.client.on('disconnect', () => {
-        this._connected = false;
-        this.stopHeartbeat();
-        this.emit('disconnected', 'CDP connection closed');
-        this.attemptReconnect();
-      });
-
-      // Re-enable safe domains on new target
       await this.enableSafeDomains();
       this.emit('connected');
     } catch (err) {
@@ -164,7 +172,6 @@ export class StealthClient extends EventEmitter {
 
   async enableSafeDomains(): Promise<void> {
     if (!this.client) throw new Error('Not connected');
-    // Enable Page and Runtime — the essential domains for mirroring
     await this.client.send('Page.enable');
     await this.client.send('Runtime.enable');
   }
@@ -184,7 +191,6 @@ export class StealthClient extends EventEmitter {
 
   on(event: string, handler: (...args: unknown[]) => void): this {
     if (event.includes('.')) {
-      // CDP event like 'Page.screencastFrame'
       if (isDomainBlocked(event)) {
         throw new Error(`Cannot subscribe to event "${event}" — domain is blocked`);
       }
@@ -193,7 +199,6 @@ export class StealthClient extends EventEmitter {
       }
       return this;
     }
-    // Regular EventEmitter event
     return super.on(event, handler);
   }
 
@@ -201,8 +206,9 @@ export class StealthClient extends EventEmitter {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(async () => {
       try {
-        if (this.client && this._connected) {
-          await this.client.send('Browser.getVersion');
+        if (this.browserConn && !this.browserConn.closed && this._connected) {
+          // Browser.getVersion is browser-level — send without sessionId
+          await this.browserConn.send('Browser.getVersion');
         }
       } catch {
         this._connected = false;
@@ -221,7 +227,9 @@ export class StealthClient extends EventEmitter {
   }
 
   private async attemptReconnect(): Promise<void> {
-    // Dedupe: if already in a reconnect loop, don't spawn a second one
+    // Shared-connection mode: the owner orchestrates reconnect
+    if (!this.ownsBrowserConn) return;
+
     if (this._reconnecting) return;
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       this.emit('error', new Error('Max reconnect attempts reached'));
@@ -240,6 +248,12 @@ export class StealthClient extends EventEmitter {
     await new Promise((r) => setTimeout(r, delay));
 
     try {
+      // Drop the dead browser conn so connect() rebuilds it
+      this.browserConn = null;
+      this.session = null;
+      this.client = null;
+      this.currentTargetId = null;
+
       await this.connect();
       await this.enableSafeDomains();
       this.startHeartbeat();
@@ -254,15 +268,26 @@ export class StealthClient extends EventEmitter {
   async disconnect(): Promise<void> {
     this.stopHeartbeat();
     this._connected = false;
-    this.maxReconnectAttempts = 0; // Prevent reconnection after intentional disconnect
+    this.maxReconnectAttempts = 0;
 
-    if (this.client) {
+    if (this.session) {
       try {
-        await this.client.close();
+        await this.session.close();
       } catch {
-        // Ignore close errors
+        /* ignore */
       }
-      this.client = null;
+      this.session = null;
     }
+    this.client = null;
+
+    if (this.browserConn && this.ownsBrowserConn) {
+      try {
+        await this.browserConn.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.browserConn = null;
+    this.ownsBrowserConn = false;
   }
 }

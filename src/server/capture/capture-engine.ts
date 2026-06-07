@@ -42,8 +42,11 @@ export class CaptureEngine extends EventEmitter {
       this.providerType = 'screencast';
       this.active = true;
       return;
-    } catch {
-      // Screencast failed, try screenshot fallback
+    } catch (err) {
+      // Screencast failed, try screenshot fallback. Log so silent fallback
+      // doesn't hide bugs in screencast restart (e.g. after tab switch).
+      // eslint-disable-next-line no-console
+      console.error('[CaptureEngine] screencast failed, falling back to screenshot:', (err as Error).message);
     }
 
     // Fallback to screenshot polling

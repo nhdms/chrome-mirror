@@ -1,15 +1,8 @@
 import { EventEmitter } from 'events';
-import CDP from 'chrome-remote-interface';
 import { DEFAULT_CDP_HOST, DEFAULT_CDP_PORT } from '../../shared/constants.js';
 import type { TabInfo } from '../../shared/protocol.js';
 import { appendTokenToWsUrl } from '../cli/parse-cdp-host.js';
 import { DirectWsCdp } from './direct-ws-cdp.js';
-
-interface CdpLike {
-  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
-  close(): Promise<void> | void;
-  on(event: string, handler: (...args: any[]) => void): unknown;
-}
 
 export type { TabInfo };
 
@@ -30,7 +23,10 @@ export class TabWatcher extends EventEmitter {
   activeTargetId: string | null = null;
   private safetyPollTimer: ReturnType<typeof setInterval> | null = null;
   private running = false;
-  private browserClient: CdpLike | null = null;
+  private browserClient: DirectWsCdp | null = null;
+  private ownsBrowserClient = false;
+  /** Subscribed event handlers, for cleanup on stop() */
+  private subscribedHandlers: Array<{ event: string; handler: (...a: unknown[]) => void }> = [];
 
   /** Current known tab list (page targets only, no extensions/devtools) */
   private tabs: TabInfo[] = [];
@@ -58,11 +54,27 @@ export class TabWatcher extends EventEmitter {
     // pollIntervalMs accepted for backward compat but ignored — safety poll is fixed 5s
   }
 
+  /**
+   * Inject a browser-level WS connection owned by another component (typically
+   * the Session orchestrator who shares it with StealthClient). Must be called
+   * before `start()`. The injected connection will NOT be closed by `stop()`.
+   */
+  useSharedBrowserConnection(conn: DirectWsCdp): void {
+    this.browserClient = conn;
+    this.ownsBrowserClient = false;
+  }
+
   /** Resolve the effective browser-level WS URL for direct connect. */
-  private resolveBrowserWsUrl(): string | undefined {
+  private async resolveBrowserWsUrl(): Promise<string> {
     const { wsUrl, token } = this;
-    if (!wsUrl) return undefined;
-    return token ? appendTokenToWsUrl(wsUrl, token) : wsUrl;
+    if (wsUrl) {
+      return token ? appendTokenToWsUrl(wsUrl, token) : wsUrl;
+    }
+    const res = await fetch(`http://${this.host}:${this.port}/json/version`);
+    if (!res.ok) throw new Error(`/json/version returned ${res.status}`);
+    const info = (await res.json()) as { webSocketDebuggerUrl?: string };
+    if (!info.webSocketDebuggerUrl) throw new Error('No webSocketDebuggerUrl in /json/version');
+    return info.webSocketDebuggerUrl;
   }
 
   async start(initialTargetId?: string): Promise<void> {
@@ -84,45 +96,44 @@ export class TabWatcher extends EventEmitter {
   /** Connect (or reconnect) the browser-level CDP socket and subscribe to Target.* events */
   private async connectBrowserCdp(): Promise<void> {
     try {
-      const effectiveWsUrl = this.resolveBrowserWsUrl();
-
-      if (effectiveWsUrl) {
-        // Direct WS connect via our minimal client (browserless-compatible).
-        this.browserClient = await DirectWsCdp.connect(effectiveWsUrl);
-      } else {
-        // Standard Chrome: discover browser WS via /json/version, connect via CRI.
-        const versionRes = await fetch(`http://${this.host}:${this.port}/json/version`);
-        const versionInfo = (await versionRes.json()) as { webSocketDebuggerUrl: string };
-        const wsUrl = versionInfo.webSocketDebuggerUrl;
-        this.browserClient = (await CDP({
-          target: wsUrl,
-          local: true,
-        } as Parameters<typeof CDP>[0])) as unknown as CdpLike;
+      // Build our own connection only if no shared one was injected
+      if (!this.browserClient) {
+        const wsUrl = await this.resolveBrowserWsUrl();
+        this.browserClient = await DirectWsCdp.connect(wsUrl);
+        this.ownsBrowserClient = true;
       }
 
-      // Discover targets
-      await (this.browserClient as any).send('Target.setDiscoverTargets', { discover: true });
+      const conn = this.browserClient;
 
-      // Listen for target events
-      (this.browserClient as any).on('Target.targetCreated', () => {
+      // Discover targets (browser-level — no sessionId)
+      await conn.send('Target.setDiscoverTargets', { discover: true });
+
+      // Subscribe to Target.* events. These are browser-level (no sessionId).
+      const onTargetChange = () => {
         this.checkActiveTarget();
         this.scheduleTabsChanged();
-      });
-
-      (this.browserClient as any).on('Target.targetInfoChanged', () => {
-        this.checkActiveTarget();
-        this.scheduleTabsChanged();
-      });
-
-      (this.browserClient as any).on('Target.targetDestroyed', () => {
-        this.checkActiveTarget();
-        this.scheduleTabsChanged();
-      });
-
-      (this.browserClient as any).on('disconnect', () => {
+      };
+      const onDisconnect = () => {
+        // Only own-connection paths reconnect at this layer; if the conn is
+        // shared, the owner orchestrates reconnect and will recall us via
+        // resubscribeAfterReconnect().
+        if (!this.ownsBrowserClient) return;
         this.browserClient = null;
+        this.subscribedHandlers = [];
         this.scheduleBrowserReconnect();
-      });
+      };
+
+      conn.on('Target.targetCreated', onTargetChange);
+      conn.on('Target.targetInfoChanged', onTargetChange);
+      conn.on('Target.targetDestroyed', onTargetChange);
+      conn.on('disconnect', onDisconnect);
+
+      this.subscribedHandlers = [
+        { event: 'Target.targetCreated', handler: onTargetChange },
+        { event: 'Target.targetInfoChanged', handler: onTargetChange },
+        { event: 'Target.targetDestroyed', handler: onTargetChange },
+        { event: 'disconnect', handler: onDisconnect },
+      ];
 
       // Successful (re)connect — reset counter
       this.browserReconnectAttempts = 0;
@@ -130,6 +141,19 @@ export class TabWatcher extends EventEmitter {
       // Browser-level CDP failed — rely on safety poll only; schedule reconnect
       this.scheduleBrowserReconnect();
     }
+  }
+
+  /**
+   * Called by the shared-connection owner after it has re-established the WS,
+   * so this watcher can re-subscribe to Target.* events on the new socket.
+   */
+  async resubscribeAfterReconnect(): Promise<void> {
+    if (!this.running || this.ownsBrowserClient) return;
+    // browserClient was set via useSharedBrowserConnection() before this call
+    this.activeTargetId = null;
+    await this.connectBrowserCdp();
+    await this.checkActiveTarget();
+    this.emitTabsChanged();
   }
 
   /** Schedule an exponential-backoff reconnect of the browser CDP socket */
@@ -168,12 +192,24 @@ export class TabWatcher extends EventEmitter {
       this.tabsChangedTimer = null;
     }
     if (this.browserClient) {
-      try {
-        (this.browserClient as any).close();
-      } catch {
-        // ignore
+      // Unsubscribe handlers regardless of ownership so a shared conn isn't polluted
+      for (const { event, handler } of this.subscribedHandlers) {
+        try {
+          this.browserClient.off(event, handler);
+        } catch {
+          /* ignore */
+        }
+      }
+      this.subscribedHandlers = [];
+      if (this.ownsBrowserClient) {
+        try {
+          this.browserClient.close();
+        } catch {
+          /* ignore */
+        }
       }
       this.browserClient = null;
+      this.ownsBrowserClient = false;
     }
   }
 
@@ -248,26 +284,32 @@ export class TabWatcher extends EventEmitter {
           !t.url.startsWith('devtools://'),
       );
 
-      // Find first page-type target (Chrome lists active tab first)
-      const activePage = pageTabs[0];
+      // The viewer chooses which tab is "active" — never auto-switch based on
+      // Chrome's target list order. Only react if our selected target has been
+      // destroyed (e.g. user closed it in Chrome), in which case fall back to
+      // the first remaining page.
+      const stillExists = this.activeTargetId
+        ? pageTabs.some((t) => t.targetId === this.activeTargetId)
+        : false;
 
-      if (activePage && this.activeTargetId !== activePage.targetId) {
+      if (!stillExists && pageTabs.length > 0) {
+        const fallback = pageTabs[0];
         const previousId = this.activeTargetId;
-        this.activeTargetId = activePage.targetId;
+        this.activeTargetId = fallback.targetId;
         this.emit('tabChanged', {
-          targetId: activePage.targetId,
+          targetId: fallback.targetId,
           previousTargetId: previousId,
-          title: activePage.title,
-          url: activePage.url,
+          title: fallback.title,
+          url: fallback.url,
         });
       }
 
-      // Update tab list and check if it changed
+      // Update tab list — active flag follows our authoritative activeTargetId
       const newTabs: TabInfo[] = pageTabs.map((t) => ({
         id: t.targetId,
         title: t.title,
         url: t.url,
-        active: t.targetId === (activePage?.targetId ?? this.activeTargetId),
+        active: t.targetId === this.activeTargetId,
       }));
 
       if (this.tabsListChanged(newTabs)) {

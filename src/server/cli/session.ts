@@ -339,9 +339,19 @@ export class MirrorSession extends EventEmitter {
               const data = msg.data as { targetId?: string } | undefined;
               const targetId = data?.targetId;
               if (targetId && this.tabWatcher) {
-                await this.switchToTarget(targetId);
+                // Pass the tab's url/title so switchToTarget broadcasts
+                // urlChanged/titleChanged for the new tab.
+                const tab = this.tabWatcher.getTabs().find((t) => t.id === targetId);
+                await this.switchToTarget(targetId, { url: tab?.url, title: tab?.title });
                 result = 'ok';
               }
+              break;
+            }
+            case 'getTabs': {
+              // Used by TabStrip on mount — late lazy-load misses the initial
+              // viewer:connected push, so it pulls instead.
+              const tabs = this.tabWatcher?.getTabs() ?? [];
+              result = JSON.stringify(tabs);
               break;
             }
             case 'closeTab': {
@@ -362,6 +372,10 @@ export class MirrorSession extends EventEmitter {
                 await this.switchToTarget(newTargetId);
                 result = newTargetId;
               }
+              break;
+            }
+            case 'openDevtools': {
+              result = (await this.buildDevtoolsUrl()) ?? '';
               break;
             }
             case 'setCdpHost': {
@@ -538,13 +552,19 @@ export class MirrorSession extends EventEmitter {
     await this.capture.start();
     this.log.info('Screen capture started');
 
-    // Start tab watcher
+    // Start tab watcher — share StealthClient's browser-level WS so we don't
+    // open a second one (Chrome would reject it).
     this.tabWatcher = new TabWatcher({
       host: this.config.chromeHost,
       port: this.config.chromePort,
       wsUrl: this.config.chromeWsUrl,
       token: this.config.chromeToken,
     });
+
+    const sharedConn = this.client.browserConnection;
+    if (sharedConn) {
+      this.tabWatcher.useSharedBrowserConnection(sharedConn);
+    }
 
     this.tabWatcher.on(
       'tabChanged',
@@ -557,9 +577,23 @@ export class MirrorSession extends EventEmitter {
       },
     );
 
-    // TabWatcher.start() calls checkActiveTarget() which uses Target.getTargets via browser CDP.
-    // No separate HTTP /json/list fetch needed.
     await this.tabWatcher.start();
+
+    // When StealthClient reconnects after a drop, it builds a fresh browser
+    // WS — re-inject into TabWatcher and resubscribe to Target.* events.
+    this.client.on('reconnected', async () => {
+      if (this.tabWatcher && this.client) {
+        const newConn = this.client.browserConnection;
+        if (newConn) {
+          this.tabWatcher.useSharedBrowserConnection(newConn);
+          try {
+            await this.tabWatcher.resubscribeAfterReconnect();
+          } catch (err) {
+            this.log.warn(`TabWatcher resubscribe failed: ${(err as Error).message}`);
+          }
+        }
+      }
+    });
   }
 
   /**
@@ -658,6 +692,32 @@ export class MirrorSession extends EventEmitter {
   }
 
   /**
+   * Resolve a DevTools frontend URL for the active target by querying the
+   * CDP HTTP discovery endpoint. Returns an absolute URL or null if no
+   * suitable endpoint is reachable (e.g. WS-only browserless without HTTP).
+   */
+  private async buildDevtoolsUrl(): Promise<string | null> {
+    const activeId = this.tabWatcher?.activeTargetId;
+    if (!activeId) return null;
+
+    let httpBase: string;
+    let wsHost: string;
+    const wsUrl = this.config.chromeWsUrl;
+    if (wsUrl) {
+      const u = new URL(wsUrl);
+      const scheme = u.protocol === 'wss:' ? 'https:' : 'http:';
+      httpBase = `${scheme}//${u.host}`;
+      wsHost = u.host;
+    } else {
+      httpBase = `http://${this.config.chromeHost}:${this.config.chromePort}`;
+      wsHost = `${this.config.chromeHost}:${this.config.chromePort}`;
+    }
+
+    // Use Chrome's locally bundled DevTools (no Google CDN dependency).
+    return `${httpBase}/devtools/inspector.html?ws=${wsHost}/devtools/page/${activeId}`;
+  }
+
+  /**
    * Tear down old CDP stack, update config, reconnect.
    * Called by the setCdpHost control action.
    */
@@ -743,6 +803,12 @@ export class MirrorSession extends EventEmitter {
     this.switching = true;
     this.log.info(`Switching to target: ${targetId}`);
     try {
+      // 0. Claim the target eagerly so any concurrent TabWatcher poll sees the
+      //    new intent and won't snap back to a stale "active" guess.
+      if (this.tabWatcher) {
+        this.tabWatcher.activeTargetId = targetId;
+      }
+
       // 1. Bring tab to front in Chrome
       if (this.tabWatcher) {
         await this.tabWatcher.activateTarget(targetId);
@@ -791,10 +857,8 @@ export class MirrorSession extends EventEmitter {
       }
     } catch (err) {
       this.log.error(`Failed to switch tab: ${(err as Error).message}`);
-      // Reset activeTargetId so next event re-fires
-      if (this.tabWatcher) {
-        this.tabWatcher.activeTargetId = null;
-      }
+      // Keep tabWatcher.activeTargetId pointing at the requested target — clearing
+      // it would let the safety poll snap back to pageTabs[0] (= often the wrong tab).
     } finally {
       this.switching = false;
     }
